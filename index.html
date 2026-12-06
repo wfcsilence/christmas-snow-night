@@ -102,8 +102,9 @@ header p{margin:0;color:#e2e7f4;font-size:13px;letter-spacing:.16em}
 <noscript>请启用 JavaScript 以播放纸镇的送礼故事。</noscript>
 </main>
 <!--
-Three.js is distributed under the MIT License.
+Three.js and the adapted Papercraft PaperPost code are distributed under the MIT License.
 Copyright © 2010-2021 Three.js Authors.
+Copyright (c) 2026 Shikhar (Papercraft, https://github.com/xikhar/papercraft).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -591,8 +592,7 @@ function slopeY(x) {
 const hasDepth=renderer.capabilities.isWebGL2||renderer.extensions.has("WEBGL_depth_texture");
 const fullFrame=new T.WebGLRenderTarget(1,1,{format:T.RGBAFormat,stencilBuffer:false});
 if(hasDepth) fullFrame.depthTexture=new T.DepthTexture(1,1,T.UnsignedIntType);
-const blurHoriz=new T.WebGLRenderTarget(1,1,{depthBuffer:false,stencilBuffer:false});
-const blurVert=new T.WebGLRenderTarget(1,1,{depthBuffer:false,stencilBuffer:false});
+const defocused=new T.WebGLRenderTarget(1,1,{depthBuffer:false,stencilBuffer:false});
 const lensScene=new T.Scene(), lensCamera=new T.Camera();
 const lensVertex=`
   varying vec2 vUv;
@@ -601,63 +601,76 @@ const lensVertex=`
     gl_Position=vec4(position.xy,0.0,1.0);
   }
 `;
+// Tilt-shift focus and depth-aware disc sampling adapted from Papercraft PaperPost.
+// Copyright (c) 2026 Shikhar (@xikhar), MIT. See the Papercraft repository for source.
+const dofCommon=`
+  uniform sampler2D image,depthImage;
+  uniform vec2 texel,clipRange;
+  uniform vec3 focus,paperSmoke;
+  uniform vec4 lensSettings;
+  varying vec2 vUv;
+  float luma(vec3 c){return dot(c,vec3(0.2126,0.7152,0.0722));}
+  float circleOfConfusion(vec2 uv){
+    float offsetY=uv.y-focus.y;
+    float signedFocus=offsetY;
+    #ifdef PAPER_DEPTH
+      float d=texture2D(depthImage,uv).r;
+      float eye=clipRange.x*clipRange.y/(clipRange.y-d*(clipRange.y-clipRange.x));
+      signedFocus=mix(offsetY,(eye-focus.z)/focus.z*lensSettings.x,0.8);
+    #endif
+    float a=clamp((abs(signedFocus)-lensSettings.y*.5)/lensSettings.z,0.0,1.0);
+    a=mix(a,a*a*(3.0-2.0*a),.35);
+    vec2 puff=(uv-paperSmoke.xy)*vec2(texel.y/texel.x,1.0);
+    float protect=1.0-.47*paperSmoke.z*(1.0-smoothstep(.035,.105,length(puff)));
+    return min(a*(signedFocus<0.0?1.6:1.0),1.0)*lensSettings.w*protect;
+  }
+`;
+const dofUniforms={
+  image:{value:fullFrame.texture},depthImage:{value:fullFrame.depthTexture},
+  texel:{value:new T.Vector2()},focus:{value:new T.Vector3(.5,.49,19)},
+  paperSmoke:{value:new T.Vector3(-3,-3,0)},
+  clipRange:{value:new T.Vector2(camera.near,camera.far)},
+  lensSettings:{value:new T.Vector4()}
+};
+const lensDefines=hasDepth?{PAPER_DEPTH:1}:{};
 const blurShader=new T.ShaderMaterial({
-  depthWrite:false, depthTest:false,
-  uniforms:{image:{value:null}, axis:{value:new T.Vector2()}},
+  depthWrite:false,depthTest:false,defines:lensDefines,uniforms:dofUniforms,
   vertexShader:lensVertex,
-  fragmentShader:`
-    uniform sampler2D image;
-    uniform vec2 axis;
-    varying vec2 vUv;
-    void main() {
-      // Bilinear tap locations integrate a nine-sample Gaussian in five reads.
-      vec3 soft=texture2D(image,vUv).rgb*0.227027;
-      soft+=(texture2D(image,vUv+axis*1.384615).rgb+texture2D(image,vUv-axis*1.384615).rgb)*0.316216;
-      soft+=(texture2D(image,vUv+axis*3.230769).rgb+texture2D(image,vUv-axis*3.230769).rgb)*0.070270;
-      gl_FragColor=vec4(soft,1.0);
+  fragmentShader:dofCommon+`
+    void main(){
+      vec3 base=texture2D(image,vUv).rgb;
+      float radius=circleOfConfusion(vUv);
+      if(radius<0.7){gl_FragColor=vec4(base,1.0);return;}
+      vec3 total=base;
+      float weights=1.0;
+      float phase=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)*6.283185;
+      for(int i=0;i<24;i++){
+        float f=pow((float(i)+.5)/24.0,.75);
+        float angle=float(i)*2.39996323+phase;
+        vec2 offset=vec2(cos(angle),sin(angle))*radius*f;
+        vec2 uv=clamp(vUv+offset*texel,texel*.5,1.0-texel*.5);
+        float weight=smoothstep(radius*f-1.0,radius*f+1.0,circleOfConfusion(uv))*pow(f,.6667);
+        vec3 tap=texture2D(image,uv).rgb;
+        weight*=1.0+.35*luma(tap);
+        total+=tap*weight;
+        weights+=weight;
+      }
+      gl_FragColor=vec4(total/weights,1.0);
     }
   `
 });
+
 const compositeShader=new T.ShaderMaterial({
   depthWrite:false,depthTest:false,
-  defines:hasDepth?{PAPER_DEPTH:1}:{},
-  uniforms:{
-    image:{value:fullFrame.texture}, softImage:{value:blurVert.texture},
-    depthImage:{value:fullFrame.depthTexture}, texel:{value:new T.Vector2()},
-    focus:{value:new T.Vector3(.5,.49,19)},
-    settle:{value:0},
-    paperSmoke:{value:new T.Vector3(-3,-3,0)},
-    clipRange:{value:new T.Vector2(camera.near,camera.far)}
-  },
+  defines:lensDefines,
+  uniforms:{...dofUniforms,softImage:{value:defocused.texture},settle:{value:0}},
   vertexShader:lensVertex,
-  fragmentShader:`
-    uniform sampler2D image,softImage;
-    #ifdef PAPER_DEPTH
-      uniform sampler2D depthImage;
-    #endif
-    uniform vec2 texel,clipRange;
-    uniform vec3 focus;
-    uniform float settle;
-    uniform vec3 paperSmoke;
-    varying vec2 vUv;
-
-    float luma(vec3 c) { return dot(c,vec3(0.2126,0.7152,0.0722)); }
+  fragmentShader:dofCommon+`
+    uniform sampler2D softImage;
     void main() {
       vec3 sharp=texture2D(image,vUv).rgb;
       vec3 soft=texture2D(softImage,vUv).rgb;
-      float dy=abs(vUv.y-focus.y), dx=abs(vUv.x-focus.x);
-      float heightBlur=smoothstep(mix(0.244,0.172,settle),mix(0.50,0.414,settle),dy);
-      float sideBlur=smoothstep(0.29,0.58,dx)*0.73;
-      float blur=max(heightBlur,sideBlur);
-      #ifdef PAPER_DEPTH
-        float d=texture2D(depthImage,vUv).r;
-        float eye=clipRange.x*clipRange.y/(clipRange.y-d*(clipRange.y-clipRange.x));
-        float plate=focus.z+(vUv.y-focus.y)*9.2;
-        float depthBlur=smoothstep(mix(2.85,1.50,settle),mix(9.95,6.85,settle),abs(eye-plate));
-        blur=max(blur*0.94,depthBlur*0.97);
-      #endif
-      vec2 puff=vec2((vUv.x-paperSmoke.x)*texel.y/texel.x,vUv.y-paperSmoke.y);
-      blur*=1.0-0.58*paperSmoke.z*(1.0-smoothstep(0.045,0.127,length(puff)));
+      float blur=smoothstep(.7,3.1,circleOfConfusion(vUv));
       // Keep the focused die-cut edges from shimmering as the camera tracks the sleigh.
       vec3 east=texture2D(image,vUv+vec2(texel.x,0.0)).rgb;
       vec3 west=texture2D(image,vUv-vec2(texel.x,0.0)).rgb;
@@ -687,10 +700,10 @@ screen.frustumCulled=false;
 lensScene.add(screen);
 function sizeLens(width,height) {
   fullFrame.setSize(width,height);
-  blurHoriz.setSize(Math.max(1,Math.round(width*.5)),Math.max(1,Math.round(height*.5)));
-  blurVert.setSize(blurHoriz.width,blurHoriz.height);
+  defocused.setSize(Math.max(1,Math.round(width*.56)),Math.max(1,Math.round(height*.56)));
   compositeShader.uniforms.texel.value.set(1/width,1/height);
 }
+const forward=new T.Vector3();
 const focusProjection=new T.Vector3(), focusEye=new T.Vector3(), smokeProjection=new T.Vector3();
 function renderLens(target,settle) {
   compositeShader.uniforms.settle.value=settle;
@@ -701,25 +714,27 @@ function renderLens(target,settle) {
   focusEye.copy(target).applyMatrix4(camera.matrixWorldInverse);
   compositeShader.uniforms.focus.value.set(
     clamp(.5+focusProjection.x*.5,.34,.65),
-    clamp(.5+focusProjection.y*.5,.39,.63),
+    clamp(.5+focusProjection.y*.5,.1,.9),
     Math.max(1,-focusEye.z)
   );
   renderer.setRenderTarget(fullFrame);
   renderer.render(scene,camera);
   screen.material=blurShader;
-  const softness=Math.max(6,Math.min(18,fullFrame.height*.014));
-  blurShader.uniforms.image.value=fullFrame.texture;
-  blurShader.uniforms.axis.value.set(softness/(3.23*fullFrame.width),0);
-  renderer.setRenderTarget(blurHoriz);
-  renderer.render(lensScene,lensCamera);
-  blurShader.uniforms.image.value=blurHoriz.texture;
-  blurShader.uniforms.axis.value.set(0,softness/(3.23*fullFrame.height));
-  renderer.setRenderTarget(blurVert);
+  camera.getWorldDirection(forward);
+  const fov=camera.fov*Math.PI/180;
+  const pitch=Math.asin(clamp(-forward.y,.05,.98));
+  const shortEdge=Math.min(fullFrame.width,fullFrame.height);
+  dofUniforms.lensSettings.value.set(
+    Math.min(9,Math.tan(pitch)/fov),lerp(.36,.30,settle),lerp(.32,.30,settle),
+    Math.max(6,18*shortEdge/1080)
+  );
+  renderer.setRenderTarget(defocused);
   renderer.render(lensScene,lensCamera);
   screen.material=compositeShader;
   renderer.setRenderTarget(null);
   renderer.render(lensScene,lensCamera);
 }
+
 
 
 
@@ -2576,5 +2591,6 @@ window.paperTown={
 </script>
 </body>
 </html>
+
 
 
